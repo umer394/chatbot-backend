@@ -1,85 +1,86 @@
-# backend/routes/auth_routes.py
-from fastapi import APIRouter, HTTPException, Response
-
-from models.user_models import UserLogin
-from utils.jwt_utils import create_access_token
-from utils.auth_utils import verify_password
-import json
-from models.user_models import UserSignup
-from utils.auth_utils import hash_password, generate_user_id
 from datetime import datetime
-router = APIRouter()    
-from db.connection import db
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from db.connection import get_db
+from db.models import User
+from models.user_models import UserLogin, UserSignup
+from utils.app_settings import cookie_secure
+from utils.auth_utils import generate_user_id, hash_password, verify_password
+from utils.jwt_utils import create_access_token
+
+router = APIRouter()
+
 
 @router.post("/login")
-def login_user(user: UserLogin, response: Response):
-    found_user = db.users.find_one({"email": {"$regex": f"^{user.email}$", "$options": "i"}})
+def login_user(user: UserLogin, response: Response, db: Session = Depends(get_db)):
+    found_user = (
+        db.query(User)
+        .filter(func.lower(User.email) == user.email.lower())
+        .first()
+    )
 
     if not found_user:
         raise HTTPException(status_code=401, detail="User not found")
 
-    is_valid = verify_password(user.password, found_user["password"])
-    if not is_valid:
+    if not verify_password(user.password, found_user.password):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     token_data = {
-        "userId": str(found_user.get("userId")),
-        "name": found_user["name"],
-        "email": found_user["email"],
-        "role": found_user.get("role", "user"),
+        "userId": found_user.user_id,
+        "name": found_user.name,
+        "email": found_user.email,
+        "role": found_user.role,
     }
 
     token = create_access_token(token_data)
-    
+
     response.set_cookie(
         key="token",
         value=token,
         httponly=False,
         samesite="lax",
-        secure=False,
+        secure=cookie_secure(),
         path="/",
         max_age=3600,
     )
     return {"message": "Login successful", "user": token_data, "token": token}
 
+
 @router.post("/signup")
-def signup_user(user: UserSignup):
-    # 1️⃣ Validate passwords
+def signup_user(user: UserSignup, db: Session = Depends(get_db)):
     if user.password != user.confirmPassword:
         raise HTTPException(status_code=400, detail="Passwords do not match")
 
-    # 2️⃣ Check existing user
-    existing = db.users.find_one({"email": user.email})
+    existing = db.query(User).filter(func.lower(User.email) == user.email.lower()).first()
     if existing:
         raise HTTPException(status_code=409, detail="User already exists")
 
-    # 3️⃣ Generate unique userId
     user_id = generate_user_id()
-    while db.users.find_one({"userId": user_id}):
+    while db.query(User).filter(User.user_id == user_id).first():
         user_id = generate_user_id()
 
-    # 4️⃣ Hash password
-    hashed_pw = hash_password(user.password)
+    new_user = User(
+        user_id=user_id,
+        name=user.name,
+        email=user.email.lower(),
+        password=hash_password(user.password),
+        role="user",
+        created_at=datetime.utcnow(),
+    )
 
-    # 5️⃣ Create user document
-    new_user = {
-        "userId": user_id,
-        "name": user.name,
-        "email": user.email,
-        "password": hashed_pw,
-        "role": "user",
-        "createdAt": datetime.utcnow(),
-    }
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
 
-    db.users.insert_one(new_user)
-
-    # 6️⃣ Prepare safe response
     response_user = {
-        "userId": new_user["userId"],
-        "name": new_user["name"],
-        "email": new_user["email"],
-        "role": new_user["role"],
-        "createdAt": new_user["createdAt"],
+        "userId": new_user.user_id,
+        "name": new_user.name,
+        "email": new_user.email,
+        "role": new_user.role,
+        "createdAt": new_user.created_at.isoformat(),
     }
 
     return {"message": "User registered successfully", "user": response_user}
@@ -87,11 +88,11 @@ def signup_user(user: UserSignup):
 
 @router.post("/logout")
 def logout_user(response: Response):
-    # Cookie expire karna (delete)
     response.delete_cookie(
         key="token",
-        path="/",  # Must match the path used when setting the cookie
-        samesite="lax"  # Must match the samesite used when setting the cookie
+        path="/",
+        samesite="lax",
+        secure=cookie_secure(),
     )
 
     return {"message": "Logged out successfully"}
